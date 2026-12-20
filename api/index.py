@@ -4,20 +4,16 @@ from typing import Optional
 
 import requests
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from google.oauth2 import service_account
 from google.auth.transport.requests import Request
-from fastapi.middleware.cors import CORSMiddleware
 
 app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://aera-web-eight.vercel.app",
-        "http://localhost",
-        "*",
-    ],
+    allow_origins=["*"],
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
@@ -37,6 +33,7 @@ class PushData(BaseModel):
     send_id: Optional[str] = None
     chat_id: Optional[str] = None
     sender_id: Optional[str] = None
+    image_url: Optional[str] = None
 
 
 def get_access_token() -> str:
@@ -108,25 +105,13 @@ def send_notification(data: PushData):
         "send_id": data.send_id or "",
         "chat_id": data.chat_id or "",
         "sender_id": data.sender_id or "",
+        "image_url": data.image_url or "",
     }
 
-    notification_body = (
-        f"{data.subtitle}\n{data.body}" if data.subtitle else data.body
-    )
-
     fcm_message: dict = {
-        "notification": {
-            "title": data.title,
-            "body": notification_body,
-        },
         "data": fcm_data,
         "android": {
             "priority": "HIGH",
-            "notification": {
-                "channel_id": "high_importance_channel",
-                "visibility": "PUBLIC",
-                "default_sound": True,
-            },
         },
     }
 
