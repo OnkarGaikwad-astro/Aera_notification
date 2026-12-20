@@ -1,5 +1,6 @@
 import json
 import os
+from typing import Optional
 
 import requests
 from fastapi import FastAPI, HTTPException
@@ -15,9 +16,14 @@ FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
 
 
 class PushData(BaseModel):
-    token: str
+    token: Optional[str] = None
+    topic: Optional[str] = None
     title: str
     body: str
+    subtitle: Optional[str] = None
+    send_id: Optional[str] = None
+    chat_id: Optional[str] = None
+    sender_id: Optional[str] = None
 
 
 def get_access_token() -> str:
@@ -48,7 +54,6 @@ def home():
 
 @app.get("/check")
 def check():
-    # Do not return the credential contents or other secrets.
     return {
         "project_id_configured": bool(PROJECT_ID),
         "service_account_configured": bool(FIREBASE_SERVICE_ACCOUNT),
@@ -63,10 +68,15 @@ def send_notification(data: PushData):
             detail="Missing FIREBASE_PROJECT_ID environment variable",
         )
 
+    if not data.token and not data.topic:
+        raise HTTPException(
+            status_code=400,
+            detail="Either 'token' or 'topic' must be provided",
+        )
+
     try:
         access_token = get_access_token()
     except Exception as exc:
-        # Log the details server-side, but do not expose secrets to callers.
         print(f"Could not obtain Firebase access token: {exc}")
         raise HTTPException(
             status_code=500,
@@ -78,23 +88,41 @@ def send_notification(data: PushData):
         f"{PROJECT_ID}/messages:send"
     )
 
-    message = {
-        "message": {
-            "token": data.token,
-            "notification": {
-                "title": data.title,
-                "body": data.body,
-            },
-            "android": {
-                "priority": "HIGH",
-                "notification": {
-                    "channel_id": "high_importance_channel",
-                    "visibility": "PUBLIC",
-                    "default_sound": True,
-                },
-            },
-        }
+    fcm_data = {
+        "title": data.title,
+        "body": data.body,
+        "subtitle": data.subtitle or "",
+        "send_id": data.send_id or "",
+        "chat_id": data.chat_id or "",
+        "sender_id": data.sender_id or "",
     }
+
+    notification_body = (
+        f"{data.subtitle}\n{data.body}" if data.subtitle else data.body
+    )
+
+    fcm_message: dict = {
+        "notification": {
+            "title": data.title,
+            "body": notification_body,
+        },
+        "data": fcm_data,
+        "android": {
+            "priority": "HIGH",
+            "notification": {
+                "channel_id": "high_importance_channel",
+                "visibility": "PUBLIC",
+                "default_sound": True,
+            },
+        },
+    }
+
+    if data.topic:
+        fcm_message["topic"] = data.topic
+    else:
+        fcm_message["token"] = data.token
+
+    payload = {"message": fcm_message}
 
     try:
         response = requests.post(
@@ -103,7 +131,7 @@ def send_notification(data: PushData):
                 "Authorization": f"Bearer {access_token}",
                 "Content-Type": "application/json",
             },
-            json=message,
+            json=payload,
             timeout=15,
         )
     except requests.RequestException as exc:
