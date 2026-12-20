@@ -7,6 +7,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from google.oauth2 import service_account
 from google.auth.transport.requests import Request
+from fastapi.middleware.cors import CORSMiddleware
 
 app = FastAPI()
 
