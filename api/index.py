@@ -10,6 +10,18 @@ from google.auth.transport.requests import Request
 
 app = FastAPI()
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "https://aera-web-eight.vercel.app",
+        "http://localhost",
+        "*",
+    ],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
+
 PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "galexi-eebbe")
 FIREBASE_SERVICE_ACCOUNT = os.environ.get("FIREBASE_SERVICE_ACCOUNT")
 FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
