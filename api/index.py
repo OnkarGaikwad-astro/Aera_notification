@@ -33,6 +33,8 @@ class PushData(BaseModel):
     send_id: Optional[str] = None
     chat_id: Optional[str] = None
     sender_id: Optional[str] = None
+    sender_name: Optional[str] = None
+    sender_pic: Optional[str] = None
     image_url: Optional[str] = None
 
 
@@ -105,6 +107,8 @@ def send_notification(data: PushData):
         "send_id": data.send_id or "",
         "chat_id": data.chat_id or "",
         "sender_id": data.sender_id or "",
+        "sender_name": data.sender_name or "",
+        "sender_pic": data.sender_pic or "",
         "image_url": data.image_url or "",
     }
 
