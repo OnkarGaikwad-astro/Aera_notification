@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 from typing import Any, Dict, List, Optional, Set
@@ -26,6 +27,19 @@ SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
 
+GEMINI_API_KEYS = [
+    k.strip()
+    for k in os.environ.get(
+        "GEMINI_API_KEYS", os.environ.get("GEMINI_API_KEY", "")
+    ).split(",")
+    if k.strip()
+]
+
+AUREX_SYSTEM_DIRECTIVE = (
+    "Imagine you are an AI built by Astro named Aurex, running in a messaging app named Aera. "
+    "Do not always mention all info about yourself; answer what was asked in a friendly, concise tone."
+)
+
 
 class PushData(BaseModel):
     token: Optional[str] = None
@@ -39,6 +53,15 @@ class PushData(BaseModel):
     sender_name: Optional[str] = None
     sender_pic: Optional[str] = None
     image_url: Optional[str] = None
+
+
+class AurexRequest(BaseModel):
+    prompt: str = ""
+    chat_id: Optional[str] = None
+    use_context_search: bool = False
+    context_snippet: str = ""
+    image_urls: List[str] = []
+    inline_images: List[Dict[str, str]] = []
 
 
 def get_access_token() -> str:
@@ -73,6 +96,15 @@ def supabase_get(path: str, params: Dict[str, str]) -> List[Dict[str, Any]]:
     if res.ok:
         data = res.json()
         return data if isinstance(data, list) else []
+    return []
+
+
+def get_gemini_keys() -> List[str]:
+    if GEMINI_API_KEYS:
+        return GEMINI_API_KEYS
+    rows = supabase_get("aurex_api", {"select": "keys", "limit": "1"})
+    if rows and isinstance(rows[0].get("keys"), list):
+        return [str(k).strip() for k in rows[0]["keys"] if str(k).strip()]
     return []
 
 
@@ -153,13 +185,98 @@ def check():
         "project_id_configured": bool(PROJECT_ID),
         "service_account_configured": bool(FIREBASE_SERVICE_ACCOUNT),
         "supabase_configured": bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY),
+        "gemini_configured": bool(get_gemini_keys()),
     }
+
+
+@app.post("/aurex")
+def generate_aurex_reply(data: AurexRequest):
+    keys = get_gemini_keys()
+    if not keys:
+        raise HTTPException(status_code=500, detail="No Gemini API keys configured")
+
+    parts: List[Dict[str, Any]] = []
+
+    for img in data.inline_images:
+        raw_b64 = (img.get("data") or "").strip()
+        mime_type = (img.get("mime_type") or "image/jpeg").strip()
+        if raw_b64:
+            parts.append({"inline_data": {"mime_type": mime_type, "data": raw_b64}})
+
+    for url in data.image_urls:
+        if not url.startswith("http"):
+            continue
+        try:
+            r = requests.get(url, timeout=10)
+            if r.ok and r.content:
+                lower = url.lower()
+                mime = (
+                    "image/png"
+                    if lower.endswith(".png")
+                    else "image/webp"
+                    if lower.endswith(".webp")
+                    else "image/gif"
+                    if lower.endswith(".gif")
+                    else "image/jpeg"
+                )
+                parts.append(
+                    {
+                        "inline_data": {
+                            "mime_type": mime,
+                            "data": base64.b64encode(r.content).decode("utf-8"),
+                        }
+                    }
+                )
+        except Exception:
+            pass
+
+    prompt_text = data.prompt.strip()
+    if not prompt_text and parts:
+        prompt_text = "Analyze or describe the attached image(s) and help the user."
+
+    context_note = (
+        f"\nConversation context: {data.context_snippet}"
+        if data.context_snippet.strip()
+        else ""
+    )
+    parts.append({"text": f"{prompt_text}{context_note}\n\n{AUREX_SYSTEM_DIRECTIVE}"})
+
+    for api_key in keys:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"gemini-2.5-flash:generateContent?key={api_key}"
+        )
+        try:
+            res = requests.post(
+                url,
+                json={"contents": [{"role": "user", "parts": parts}]},
+                timeout=30,
+            )
+            if res.status_code == 200:
+                body = res.json()
+                text = (
+                    body.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                )
+                if text:
+                    return {"reply": text}
+            if res.status_code in (401, 403, 429):
+                continue
+            break
+        except Exception:
+            continue
+
+    raise HTTPException(status_code=502, detail="Gemini generation failed")
 
 
 @app.post("/send")
 def send_notification(data: PushData):
     if not data.token and not data.topic:
-        raise HTTPException(status_code=400, detail="Either 'token' or 'topic' is required")
+        raise HTTPException(
+            status_code=400, detail="Either 'token' or 'topic' is required"
+        )
     access_token = get_access_token()
     result = send_fcm(access_token, data)
     if not result["ok"]:
