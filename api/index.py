@@ -157,25 +157,28 @@ def embed_text(text: str) -> Optional[List[float]]:
     clean = (text or "").strip()
     if not clean:
         return None
-    for api_key in get_gemini_keys():
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"text-embedding-004:embedContent?key={api_key}"
-        )
-        try:
-            r = requests.post(
-                url,
-                json={"content": {"parts": [{"text": clean}]}},
-                timeout=10,
+    for model in ("gemini-embedding-001", "text-embedding-004"):
+        for api_key in get_gemini_keys():
+            url = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:embedContent?key={api_key}"
             )
-            if r.status_code == 200:
-                vals = r.json().get("embedding", {}).get("values")
-                if isinstance(vals, list) and len(vals) == 768:
-                    return vals
-            if r.status_code in (401, 403, 429):
+            payload: Dict[str, Any] = {"content": {"parts": [{"text": clean}]}}
+            if model == "gemini-embedding-001":
+                payload["outputDimensionality"] = 768
+            try:
+                r = requests.post(url, json=payload, timeout=10)
+                if r.status_code == 200:
+                    vals = r.json().get("embedding", {}).get("values")
+                    if isinstance(vals, list) and len(vals) == 768:
+                        return vals
+                print(f"[EMBED] {model} status={r.status_code} body={r.text[:200]}")
+                if r.status_code in (401, 403, 429):
+                    continue
+                break
+            except Exception as exc:
+                print(f"[EMBED] {model} err={exc}")
                 continue
-        except Exception:
-            continue
     return None
 
 
