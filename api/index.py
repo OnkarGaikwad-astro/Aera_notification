@@ -69,11 +69,19 @@ class AurexRequest(BaseModel):
     is_group: bool = False
     is_chatbot: bool = False
     members: List[str] = []
-    use_context_search: bool = False
+    use_context_search: bool = True
+    replied_message: str = ""
+    replied_sender: str = ""
     context_snippet: str = ""
     image_urls: List[str] = []
     inline_images: List[Dict[str, str]] = []
     save_to_supabase: bool = False
+
+
+class SearchRequest(BaseModel):
+    chat_id: str
+    query: str
+    limit: int = 12
 
 
 def get_access_token() -> str:
@@ -145,6 +153,56 @@ def get_gemini_keys() -> List[str]:
     return []
 
 
+def embed_text(text: str) -> Optional[List[float]]:
+    clean = (text or "").strip()
+    if not clean:
+        return None
+    for api_key in get_gemini_keys():
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"text-embedding-004:embedContent?key={api_key}"
+        )
+        try:
+            r = requests.post(
+                url,
+                json={"content": {"parts": [{"text": clean}]}},
+                timeout=10,
+            )
+            if r.status_code == 200:
+                vals = r.json().get("embedding", {}).get("values")
+                if isinstance(vals, list) and len(vals) == 768:
+                    return vals
+            if r.status_code in (401, 403, 429):
+                continue
+        except Exception:
+            continue
+    return None
+
+
+def match_similar_messages(
+    chat_id: str, query: str, limit: int = 8
+) -> List[Dict[str, Any]]:
+    vec = embed_text(query)
+    if not vec or not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
+        return []
+    try:
+        res = requests.post(
+            f"{SUPABASE_URL}/rest/v1/rpc/match_messages",
+            headers=supabase_headers(),
+            json={
+                "query_embedding": vec,
+                "match_chat_id": chat_id,
+                "match_count": limit,
+            },
+            timeout=10,
+        )
+        if res.ok and isinstance(res.json(), list):
+            return res.json()
+    except Exception:
+        pass
+    return []
+
+
 def send_fcm(access_token: str, data: PushData) -> Dict[str, Any]:
     url = f"https://fcm.googleapis.com/v1/projects/{PROJECT_ID}/messages:send"
     fcm_data = {
@@ -192,13 +250,16 @@ def parse_message_preview(raw_msg: str, msg_type: str) -> tuple[str, Optional[st
         try:
             obj = json.loads(raw)
             if isinstance(obj, dict) and "body" in obj:
-                return (str(obj.get("body") or "Replied to a message"), None)
+                q_sender = str(obj.get("sender") or "").strip()
+                reply_txt = str(obj.get("body") or "Replied to a message")
+                prefix = f"↩ Replied to {q_sender}: " if q_sender else "↩ "
+                return (f"{prefix}{reply_txt}", None)
         except Exception:
             pass
         if "rpy" in raw:
             parts = raw.split("rpy")
             if len(parts) >= 3:
-                return (parts[2].strip() or "Replied to a message", None)
+                return (f"↩ {parts[2].strip() or 'Replied to a message'}", None)
 
     try:
         obj = json.loads(raw)
@@ -227,6 +288,12 @@ def check():
         "supabase_configured": bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY),
         "gemini_configured": bool(get_gemini_keys()),
     }
+
+
+@app.post("/search")
+def semantic_search(data: SearchRequest):
+    results = match_similar_messages(data.chat_id, data.query, data.limit)
+    return {"results": results}
 
 
 @app.post("/aurex")
@@ -274,12 +341,31 @@ def generate_aurex_reply(data: AurexRequest):
     if not prompt_text and parts:
         prompt_text = "Analyze or describe the attached image(s) and help the user."
 
-    context_note = (
-        f"\nConversation context: {data.context_snippet}"
-        if data.context_snippet.strip()
-        else ""
+    replied_block = ""
+    if data.replied_message.strip():
+        who = data.replied_sender.strip() or "a previous message"
+        replied_block = (
+            f'\nThe user is replying directly to {who}\'s message: '
+            f'"{data.replied_message.strip()}". Answer based on it.'
+        )
+
+    vector_block = ""
+    if data.use_context_search and data.chat_id and prompt_text:
+        matches = match_similar_messages(data.chat_id, prompt_text, 6)
+        if matches:
+            lines = [
+                f"- {m.get('sender_name', 'User')}: {parse_message_preview(str(m.get('msg') or ''), str(m.get('type') or 'message'))[0]}"
+                for m in matches
+            ]
+            vector_block = "\nRelevant past messages from this chat:\n" + "\n".join(
+                lines
+            )
+    elif data.context_snippet.strip():
+        vector_block = f"\nConversation context: {data.context_snippet}"
+
+    parts.append(
+        {"text": f"{prompt_text}{replied_block}{vector_block}\n\n{AUREX_SYSTEM_DIRECTIVE}"}
     )
-    parts.append({"text": f"{prompt_text}{context_note}\n\n{AUREX_SYSTEM_DIRECTIVE}"})
 
     for api_key in keys:
         url = (
@@ -382,6 +468,7 @@ def supabase_webhook(
         return {"skipped": "not a messages INSERT"}
 
     record = payload.get("record") or {}
+    convo_id = record.get("conversation_id")
     chat_id = str(record.get("chat_id") or "")
     sender_id = str(record.get("sender_id") or "")
     receiver_id = str(record.get("receiver_id") or "")
@@ -392,12 +479,22 @@ def supabase_webhook(
     if not chat_id or not sender_id:
         return {"skipped": "missing chat_id or sender_id"}
 
+    preview_body, image_url = parse_message_preview(raw_msg, msg_type)
+
+    # Auto-embed every text/caption message for pgvector semantic search & RAG
+    if convo_id and preview_body and preview_body != "Sent a photo":
+        vec = embed_text(f"{sender_name}: {preview_body}")
+        if vec:
+            supabase_patch(
+                "messages",
+                {"conversation_id": f"eq.{convo_id}"},
+                {"embedding": vec},
+            )
+
     if receiver_id in ("Aurex AI", "chatbot") or sender_id == receiver_id:
         return {"skipped": "chatbot or self message"}
 
-    preview_body, image_url = parse_message_preview(raw_msg, msg_type)
     access_token = get_access_token()
-
     is_group = (not receiver_id) and ("@" not in chat_id)
 
     if is_group:
