@@ -128,6 +128,8 @@ def supabase_post(path: str, payload: Dict[str, Any]) -> bool:
         json=payload,
         timeout=10,
     )
+    if not res.ok:
+        print(f"[SUPABASE POST] {path} status={res.status_code} body={res.text[:200]}")
     return res.ok
 
 
@@ -141,7 +143,24 @@ def supabase_patch(path: str, params: Dict[str, str], payload: Dict[str, Any]) -
         json=payload,
         timeout=10,
     )
+    if not res.ok:
+        print(f"[SUPABASE PATCH] {path} status={res.status_code} body={res.text[:200]}")
     return res.ok
+
+
+def supabase_delete(path: str, params: Dict[str, str]) -> bool:
+    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
+        return False
+    try:
+        res = requests.delete(
+            f"{SUPABASE_URL}/rest/v1/{path}",
+            headers=supabase_headers(),
+            params=params,
+            timeout=5,
+        )
+        return res.ok
+    except Exception:
+        return False
 
 
 def get_gemini_keys() -> List[str]:
@@ -552,8 +571,9 @@ def supabase_webhook(
     if not tokens:
         return {"skipped": "no receiver tokens"}
 
-    results = [
-        send_fcm(
+    results = []
+    for tok in tokens:
+        res = send_fcm(
             access_token,
             PushData(
                 token=tok,
@@ -567,6 +587,11 @@ def supabase_webhook(
                 image_url=image_url,
             ),
         )
-        for tok in tokens
-    ]
+        if res.get("status") == 404:
+            supabase_delete(
+                "user_fcm_tokens",
+                {"user_id": f"eq.{receiver_id}", "fcm_token": f"eq.{tok}"},
+            )
+        results.append(res)
+
     return {"mode": "direct", "sent_count": len(results), "results": results}
