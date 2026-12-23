@@ -1,4 +1,5 @@
 import base64
+from datetime import datetime, timezone
 import json
 import os
 from typing import Any, Dict, List, Optional, Set
@@ -35,6 +36,10 @@ GEMINI_API_KEYS = [
     if k.strip()
 ]
 
+AUREX_AVATAR_URL = (
+    "https://qbppenfcbrszswmfmiop.supabase.co/storage/v1/object/public/images/uploads/ai.png"
+)
+
 AUREX_SYSTEM_DIRECTIVE = (
     "Imagine you are an AI built by Astro named Aurex, running in a messaging app named Aera. "
     "Do not always mention all info about yourself; answer what was asked in a friendly, concise tone."
@@ -59,10 +64,16 @@ class PushData(BaseModel):
 class AurexRequest(BaseModel):
     prompt: str = ""
     chat_id: Optional[str] = None
+    sender_id: str = ""
+    receiver_id: str = ""
+    is_group: bool = False
+    is_chatbot: bool = False
+    members: List[str] = []
     use_context_search: bool = False
     context_snippet: str = ""
     image_urls: List[str] = []
     inline_images: List[Dict[str, str]] = []
+    save_to_supabase: bool = False
 
 
 def get_access_token() -> str:
@@ -98,6 +109,31 @@ def supabase_get(path: str, params: Dict[str, str]) -> List[Dict[str, Any]]:
         data = res.json()
         return data if isinstance(data, list) else []
     return []
+
+
+def supabase_post(path: str, payload: Dict[str, Any]) -> bool:
+    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
+        return False
+    res = requests.post(
+        f"{SUPABASE_URL}/rest/v1/{path}",
+        headers={**supabase_headers(), "Prefer": "return=minimal"},
+        json=payload,
+        timeout=10,
+    )
+    return res.ok
+
+
+def supabase_patch(path: str, params: Dict[str, str], payload: Dict[str, Any]) -> bool:
+    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
+        return False
+    res = requests.patch(
+        f"{SUPABASE_URL}/rest/v1/{path}",
+        headers={**supabase_headers(), "Prefer": "return=minimal"},
+        params=params,
+        json=payload,
+        timeout=10,
+    )
+    return res.ok
 
 
 def get_gemini_keys() -> List[str]:
@@ -265,7 +301,53 @@ def generate_aurex_reply(data: AurexRequest):
                     .get("text", "")
                 )
                 if text:
-                    return {"reply": text}
+                    saved = False
+                    if data.save_to_supabase and data.chat_id:
+                        now_iso = datetime.now(timezone.utc).isoformat()
+                        if data.is_chatbot:
+                            row = {
+                                "chat_id": data.chat_id,
+                                "sender_id": "chatbot",
+                                "receiver_id": data.sender_id or data.receiver_id,
+                                "sender_name": "Aurex AI",
+                                "type": "message",
+                                "msg": text,
+                                "msg_seen": json.dumps({}),
+                            }
+                        elif data.is_group:
+                            row = {
+                                "chat_id": data.chat_id,
+                                "sender_id": "Aurex AI",
+                                "receiver_id": "",
+                                "sender_name": "Aurex AI",
+                                "sender_prof_pic": AUREX_AVATAR_URL,
+                                "type": "message",
+                                "members": data.members,
+                                "msg": text,
+                                "msg_seen": {},
+                            }
+                        else:
+                            row = {
+                                "chat_id": data.chat_id,
+                                "sender_id": "Aurex AI",
+                                "receiver_id": data.receiver_id,
+                                "sender_name": "Aurex AI",
+                                "type": "message",
+                                "members": data.members,
+                                "msg": text,
+                                "msg_seen": json.dumps({}),
+                            }
+                        saved = supabase_post("messages", row)
+                        if saved and not data.is_chatbot:
+                            supabase_patch(
+                                "user_contacts",
+                                {"chat_id": f"eq.{data.chat_id}"},
+                                {
+                                    "last_msg": text[:120],
+                                    "last_msg_time": now_iso,
+                                },
+                            )
+                    return {"reply": text, "saved": saved}
             if res.status_code in (401, 403, 429):
                 continue
             break
