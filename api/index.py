@@ -53,6 +53,7 @@ class PushData(BaseModel):
     sender_name: Optional[str] = None
     sender_pic: Optional[str] = None
     image_url: Optional[str] = None
+    extra_data: Optional[Dict[str, Any]] = None
 
 
 class AurexRequest(BaseModel):
@@ -121,6 +122,9 @@ def send_fcm(access_token: str, data: PushData) -> Dict[str, Any]:
         "sender_pic": data.sender_pic or "",
         "image_url": data.image_url or "",
     }
+    if data.extra_data:
+        fcm_data.update({str(k): str(v) for k, v in data.extra_data.items()})
+
     fcm_message: Dict[str, Any] = {
         "data": fcm_data,
         "android": {"priority": "HIGH"},
