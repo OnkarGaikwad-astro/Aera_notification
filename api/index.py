@@ -503,17 +503,7 @@ def supabase_webhook(
 
     preview_body, image_url = parse_message_preview(raw_msg, msg_type)
 
-    # ##### #### Auto-embed every text/caption message for pgvector semantic search & RAG
-    # if convo_id and preview_body and preview_body != "Sent a photo":
-    #     vec = embed_text(f"{sender_name}: {preview_body}")
-    #     if vec:
-    #         supabase_patch(
-    #             "messages",
-    #             {"conversation_id": f"eq.{convo_id}"},
-    #             {"embedding": vec},
-    #         )
-
-    embed_debug = "skipped"
+        embed_debug = "skipped"
     if convo_id and preview_body and preview_body != "Sent a photo":
         vec = embed_text(f"{sender_name}: {preview_body}")
         if vec:
@@ -528,11 +518,6 @@ def supabase_webhook(
 
     if receiver_id in ("Aurex AI", "chatbot") or sender_id == receiver_id:
         return {"skipped": "chatbot or self message", "embed_debug": embed_debug}
-
-#############################################################################
-
-    if receiver_id in ("Aurex AI", "chatbot") or sender_id == receiver_id:
-        return {"skipped": "chatbot or self message"}
 
     access_token = get_access_token()
     is_group = (not receiver_id) and ("@" not in chat_id)
@@ -558,7 +543,7 @@ def supabase_webhook(
                 image_url=image_url,
             ),
         )
-        return {"mode": "group", "result": res}
+        return {"mode": "group", "result": res, "embed_debug": embed_debug}
 
     # 1-to-1 direct message: fetch sender avatar + all receiver device tokens
     sender_rows = supabase_get(
@@ -587,7 +572,7 @@ def supabase_webhook(
             tokens.add(fallback)
 
     if not tokens:
-        return {"skipped": "no receiver tokens"}
+        return {"skipped": "no receiver tokens", "embed_debug": embed_debug}
 
     results = []
     for tok in tokens:
@@ -612,4 +597,9 @@ def supabase_webhook(
             )
         results.append(res)
 
-    return {"mode": "direct", "sent_count": len(results), "results": results}
+    return {
+        "mode": "direct",
+        "sent_count": len(results),
+        "results": results,
+        "embed_debug": embed_debug,
+    }
