@@ -503,7 +503,7 @@ def supabase_webhook(
 
     preview_body, image_url = parse_message_preview(raw_msg, msg_type)
 
-        embed_debug = "skipped"
+    embed_debug = "skipped"
     if convo_id and preview_body and preview_body != "Sent a photo":
         vec = embed_text(f"{sender_name}: {preview_body}")
         if vec:
