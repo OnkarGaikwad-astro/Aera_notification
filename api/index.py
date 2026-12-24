@@ -513,7 +513,7 @@ def supabase_webhook(
     #             {"embedding": vec},
     #         )
 
-        embed_debug = "skipped"
+    embed_debug = "skipped"
     if convo_id and preview_body and preview_body != "Sent a photo":
         vec = embed_text(f"{sender_name}: {preview_body}")
         if vec:
@@ -525,6 +525,9 @@ def supabase_webhook(
             embed_debug = f"patched_ok={ok}_len={len(vec)}"
         else:
             embed_debug = "embed_returned_none"
+
+    if receiver_id in ("Aurex AI", "chatbot") or sender_id == receiver_id:
+        return {"skipped": "chatbot or self message", "embed_debug": embed_debug}
 
 #############################################################################
 
