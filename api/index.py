@@ -28,6 +28,9 @@ SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
 
+CLOUDFLARE_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+CLOUDFLARE_API_TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+
 GEMINI_API_KEYS = [
     k.strip()
     for k in os.environ.get(
@@ -174,30 +177,29 @@ def get_gemini_keys() -> List[str]:
 
 def embed_text(text: str) -> Optional[List[float]]:
     clean = (text or "").strip()
-    if not clean:
+    if not clean or not CLOUDFLARE_ACCOUNT_ID or not CLOUDFLARE_API_TOKEN:
         return None
-    for model in ("gemini-embedding-001", "text-embedding-004"):
-        for api_key in get_gemini_keys():
-            url = (
-                "https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model}:embedContent?key={api_key}"
-            )
-            payload: Dict[str, Any] = {"content": {"parts": [{"text": clean}]}}
-            if model == "gemini-embedding-001":
-                payload["outputDimensionality"] = 768
-            try:
-                r = requests.post(url, json=payload, timeout=10)
-                if r.status_code == 200:
-                    vals = r.json().get("embedding", {}).get("values")
-                    if isinstance(vals, list) and len(vals) == 768:
-                        return vals
-                print(f"[EMBED] {model} status={r.status_code} body={r.text[:200]}")
-                if r.status_code in (401, 403, 429):
-                    continue
-                break
-            except Exception as exc:
-                print(f"[EMBED] {model} err={exc}")
-                continue
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}"
+        "/ai/run/@cf/baai/bge-base-en-v1.5"
+    )
+    try:
+        r = requests.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}",
+                "Content-Type": "application/json",
+            },
+            json={"text": [clean]},
+            timeout=10,
+        )
+        if r.status_code == 200:
+            data = r.json().get("result", {}).get("data", [])
+            if data and isinstance(data[0], list) and len(data[0]) == 768:
+                return data[0]
+        print(f"[CF EMBED] status={r.status_code} body={r.text[:200]}")
+    except Exception as exc:
+        print(f"[CF EMBED] err={exc}")
     return None
 
 
@@ -212,7 +214,7 @@ def match_similar_messages(
             f"{SUPABASE_URL}/rest/v1/rpc/match_messages",
             headers=supabase_headers(),
             json={
-                "query_embedding": vec,
+                "query_embedding": "[" + ",".join(str(x) for x in vec) + "]",
                 "match_chat_id": chat_id,
                 "match_count": limit,
             },
@@ -309,6 +311,7 @@ def check():
         "service_account_configured": bool(FIREBASE_SERVICE_ACCOUNT),
         "supabase_configured": bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY),
         "gemini_configured": bool(get_gemini_keys()),
+        "cloudflare_configured": bool(CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN),
     }
 
 
@@ -510,7 +513,7 @@ def supabase_webhook(
             ok = supabase_patch(
                 "messages",
                 {"conversation_id": f"eq.{convo_id}"},
-                {"embedding": vec},
+                {"embedding": "[" + ",".join(str(x) for x in vec) + "]"},
             )
             embed_debug = f"patched_ok={ok}_len={len(vec)}"
         else:
