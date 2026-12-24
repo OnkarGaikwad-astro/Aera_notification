@@ -503,15 +503,30 @@ def supabase_webhook(
 
     preview_body, image_url = parse_message_preview(raw_msg, msg_type)
 
-    # Auto-embed every text/caption message for pgvector semantic search & RAG
+    # ##### #### Auto-embed every text/caption message for pgvector semantic search & RAG
+    # if convo_id and preview_body and preview_body != "Sent a photo":
+    #     vec = embed_text(f"{sender_name}: {preview_body}")
+    #     if vec:
+    #         supabase_patch(
+    #             "messages",
+    #             {"conversation_id": f"eq.{convo_id}"},
+    #             {"embedding": vec},
+    #         )
+
+        embed_debug = "skipped"
     if convo_id and preview_body and preview_body != "Sent a photo":
         vec = embed_text(f"{sender_name}: {preview_body}")
         if vec:
-            supabase_patch(
+            ok = supabase_patch(
                 "messages",
                 {"conversation_id": f"eq.{convo_id}"},
                 {"embedding": vec},
             )
+            embed_debug = f"patched_ok={ok}_len={len(vec)}"
+        else:
+            embed_debug = "embed_returned_none"
+
+#############################################################################
 
     if receiver_id in ("Aurex AI", "chatbot") or sender_id == receiver_id:
         return {"skipped": "chatbot or self message"}
