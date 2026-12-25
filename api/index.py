@@ -1,11 +1,13 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import os
+import time
 from typing import Any, Dict, List, Optional, Set
 
 import requests
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from google.oauth2 import service_account
@@ -48,6 +50,14 @@ AUREX_SYSTEM_DIRECTIVE = (
     "Do not always mention all info about yourself; answer what was asked in a friendly, concise tone."
 )
 
+# Shared HTTP session for TCP/TLS keep-alive across warm invocations
+_http = requests.Session()
+_cached_credentials: Optional[service_account.Credentials] = None
+_cached_access_token: Optional[str] = None
+_cached_token_expiry: float = 0.0
+_cached_gemini_keys: Optional[List[str]] = None
+_cached_gemini_keys_at: float = 0.0
+
 
 class PushData(BaseModel):
     token: Optional[str] = None
@@ -88,15 +98,31 @@ class SearchRequest(BaseModel):
 
 
 def get_access_token() -> str:
+    global _cached_credentials, _cached_access_token, _cached_token_expiry
+
+    now = time.time()
+    if _cached_access_token and now < (_cached_token_expiry - 120):
+        return _cached_access_token
+
     if not FIREBASE_SERVICE_ACCOUNT:
         raise RuntimeError("Missing FIREBASE_SERVICE_ACCOUNT environment variable")
-    service_account_info = json.loads(FIREBASE_SERVICE_ACCOUNT)
-    credentials = service_account.Credentials.from_service_account_info(
-        service_account_info,
-        scopes=[FCM_SCOPE],
-    )
-    credentials.refresh(Request())
-    return credentials.token
+
+    if _cached_credentials is None:
+        service_account_info = json.loads(FIREBASE_SERVICE_ACCOUNT)
+        _cached_credentials = service_account.Credentials.from_service_account_info(
+            service_account_info,
+            scopes=[FCM_SCOPE],
+        )
+
+    _cached_credentials.refresh(Request())
+    _cached_access_token = _cached_credentials.token
+    if _cached_credentials.expiry is not None:
+        _cached_token_expiry = _cached_credentials.expiry.replace(
+            tzinfo=timezone.utc
+        ).timestamp()
+    else:
+        _cached_token_expiry = now + 3000
+    return _cached_access_token
 
 
 def supabase_headers() -> Dict[str, str]:
@@ -110,11 +136,11 @@ def supabase_headers() -> Dict[str, str]:
 def supabase_get(path: str, params: Dict[str, str]) -> List[Dict[str, Any]]:
     if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
         return []
-    res = requests.get(
+    res = _http.get(
         f"{SUPABASE_URL}/rest/v1/{path}",
         headers=supabase_headers(),
         params=params,
-        timeout=10,
+        timeout=6,
     )
     if res.ok:
         data = res.json()
@@ -125,11 +151,11 @@ def supabase_get(path: str, params: Dict[str, str]) -> List[Dict[str, Any]]:
 def supabase_post(path: str, payload: Dict[str, Any]) -> bool:
     if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
         return False
-    res = requests.post(
+    res = _http.post(
         f"{SUPABASE_URL}/rest/v1/{path}",
         headers={**supabase_headers(), "Prefer": "return=minimal"},
         json=payload,
-        timeout=10,
+        timeout=8,
     )
     if not res.ok:
         print(f"[SUPABASE POST] {path} status={res.status_code} body={res.text[:200]}")
@@ -139,12 +165,12 @@ def supabase_post(path: str, payload: Dict[str, Any]) -> bool:
 def supabase_patch(path: str, params: Dict[str, str], payload: Dict[str, Any]) -> bool:
     if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
         return False
-    res = requests.patch(
+    res = _http.patch(
         f"{SUPABASE_URL}/rest/v1/{path}",
         headers={**supabase_headers(), "Prefer": "return=minimal"},
         params=params,
         json=payload,
-        timeout=10,
+        timeout=8,
     )
     if not res.ok:
         print(f"[SUPABASE PATCH] {path} status={res.status_code} body={res.text[:200]}")
@@ -155,7 +181,7 @@ def supabase_delete(path: str, params: Dict[str, str]) -> bool:
     if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
         return False
     try:
-        res = requests.delete(
+        res = _http.delete(
             f"{SUPABASE_URL}/rest/v1/{path}",
             headers=supabase_headers(),
             params=params,
@@ -167,11 +193,17 @@ def supabase_delete(path: str, params: Dict[str, str]) -> bool:
 
 
 def get_gemini_keys() -> List[str]:
+    global _cached_gemini_keys, _cached_gemini_keys_at
     if GEMINI_API_KEYS:
         return GEMINI_API_KEYS
+    now = time.time()
+    if _cached_gemini_keys and now - _cached_gemini_keys_at < 300:
+        return _cached_gemini_keys
     rows = supabase_get("aurex_api", {"select": "keys", "limit": "1"})
     if rows and isinstance(rows[0].get("keys"), list):
-        return [str(k).strip() for k in rows[0]["keys"] if str(k).strip()]
+        _cached_gemini_keys = [str(k).strip() for k in rows[0]["keys"] if str(k).strip()]
+        _cached_gemini_keys_at = now
+        return _cached_gemini_keys
     return []
 
 
@@ -184,7 +216,7 @@ def embed_text(text: str) -> Optional[List[float]]:
         "/ai/run/@cf/baai/bge-base-en-v1.5"
     )
     try:
-        r = requests.post(
+        r = _http.post(
             url,
             headers={
                 "Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}",
@@ -203,6 +235,18 @@ def embed_text(text: str) -> Optional[List[float]]:
     return None
 
 
+def save_embedding_background(convo_id: Any, sender_name: str, preview_body: str) -> None:
+    if not convo_id or not preview_body or preview_body in ("Sent a photo", "Disappearing message"):
+        return
+    vec = embed_text(f"{sender_name}: {preview_body}")
+    if vec:
+        supabase_patch(
+            "messages",
+            {"conversation_id": f"eq.{convo_id}"},
+            {"embedding": "[" + ",".join(str(x) for x in vec) + "]"},
+        )
+
+
 def match_similar_messages(
     chat_id: str, query: str, limit: int = 8
 ) -> List[Dict[str, Any]]:
@@ -210,7 +254,7 @@ def match_similar_messages(
     if not vec or not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
         return []
     try:
-        res = requests.post(
+        res = _http.post(
             f"{SUPABASE_URL}/rest/v1/rpc/match_messages",
             headers=supabase_headers(),
             json={
@@ -252,14 +296,14 @@ def send_fcm(access_token: str, data: PushData) -> Dict[str, Any]:
     else:
         fcm_message["token"] = data.token
 
-    res = requests.post(
+    res = _http.post(
         url,
         headers={
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
         },
         json={"message": fcm_message},
-        timeout=15,
+        timeout=10,
     )
     try:
         body = res.json()
@@ -270,6 +314,17 @@ def send_fcm(access_token: str, data: PushData) -> Dict[str, Any]:
 
 def parse_message_preview(raw_msg: str, msg_type: str) -> tuple[str, Optional[str]]:
     raw = (raw_msg or "").strip()
+
+    # Handle Vanish Mode / disappearing messages
+    if raw.startswith('{"_v":1,'):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and obj.get("_v") == 1:
+                body = str(obj.get("body") or "").strip()
+                return (f"⏱ {body}" if body else "Disappearing message", None)
+        except Exception:
+            return ("Disappearing message", None)
+
     if msg_type == "reply":
         try:
             obj = json.loads(raw)
@@ -339,7 +394,7 @@ def generate_aurex_reply(data: AurexRequest):
         if not url.startswith("http"):
             continue
         try:
-            r = requests.get(url, timeout=10)
+            r = _http.get(url, timeout=10)
             if r.ok and r.content:
                 lower = url.lower()
                 mime = (
@@ -398,7 +453,7 @@ def generate_aurex_reply(data: AurexRequest):
             f"gemini-2.5-flash:generateContent?key={api_key}"
         )
         try:
-            res = requests.post(
+            res = _http.post(
                 url,
                 json={"contents": [{"role": "user", "parts": parts}]},
                 timeout=30,
@@ -484,6 +539,7 @@ def send_notification(data: PushData):
 @app.post("/supabase-webhook")
 def supabase_webhook(
     payload: Dict[str, Any],
+    background_tasks: BackgroundTasks,
     x_webhook_secret: Optional[str] = Header(default=None),
 ):
     if WEBHOOK_SECRET and x_webhook_secret != WEBHOOK_SECRET:
@@ -506,21 +562,14 @@ def supabase_webhook(
 
     preview_body, image_url = parse_message_preview(raw_msg, msg_type)
 
-    embed_debug = "skipped"
-    if convo_id and preview_body and preview_body != "Sent a photo":
-        vec = embed_text(f"{sender_name}: {preview_body}")
-        if vec:
-            ok = supabase_patch(
-                "messages",
-                {"conversation_id": f"eq.{convo_id}"},
-                {"embedding": "[" + ",".join(str(x) for x in vec) + "]"},
-            )
-            embed_debug = f"patched_ok={ok}_len={len(vec)}"
-        else:
-            embed_debug = "embed_returned_none"
+    # Queue embedding generation AFTER response/FCM so notifications are instant
+    if convo_id and not raw_msg.strip().startswith('{"_v":1,'):
+        background_tasks.add_task(
+            save_embedding_background, convo_id, sender_name, preview_body
+        )
 
     if receiver_id in ("Aurex AI", "chatbot") or sender_id == receiver_id:
-        return {"skipped": "chatbot or self message", "embed_debug": embed_debug}
+        return {"skipped": "chatbot or self message"}
 
     access_token = get_access_token()
     is_group = (not receiver_id) and ("@" not in chat_id)
@@ -546,40 +595,46 @@ def supabase_webhook(
                 image_url=image_url,
             ),
         )
-        return {"mode": "group", "result": res, "embed_debug": embed_debug}
+        return {"mode": "group", "result": res}
 
-    # 1-to-1 direct message: fetch sender avatar + all receiver device tokens
-    sender_rows = supabase_get(
-        "users",
-        {"select": "profile_pic", "user_id": f"eq.{sender_id}", "limit": "1"},
-    )
+    # Fetch sender avatar and receiver device tokens in parallel
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_sender = pool.submit(
+            supabase_get,
+            "users",
+            {"select": "profile_pic", "user_id": f"eq.{sender_id}", "limit": "1"},
+        )
+        f_devices = pool.submit(
+            supabase_get,
+            "user_fcm_tokens",
+            {"select": "fcm_token", "user_id": f"eq.{receiver_id}"},
+        )
+        f_fallback = pool.submit(
+            supabase_get,
+            "users",
+            {"select": "fcm_token", "user_id": f"eq.{receiver_id}", "limit": "1"},
+        )
+        sender_rows = f_sender.result()
+        device_rows = f_devices.result()
+        user_rows = f_fallback.result()
+
     sender_pic = (sender_rows[0].get("profile_pic") if sender_rows else None) or ""
 
     tokens: Set[str] = set()
-    device_rows = supabase_get(
-        "user_fcm_tokens",
-        {"select": "fcm_token", "user_id": f"eq.{receiver_id}"},
-    )
     for row in device_rows:
         t = str(row.get("fcm_token") or "").strip()
         if t:
             tokens.add(t)
-
-    user_rows = supabase_get(
-        "users",
-        {"select": "fcm_token", "user_id": f"eq.{receiver_id}", "limit": "1"},
-    )
     if user_rows:
         fallback = str(user_rows[0].get("fcm_token") or "").strip()
         if fallback:
             tokens.add(fallback)
 
     if not tokens:
-        return {"skipped": "no receiver tokens", "embed_debug": embed_debug}
+        return {"skipped": "no receiver tokens"}
 
-    results = []
-    for tok in tokens:
-        res = send_fcm(
+    def _send_one(tok: str) -> Dict[str, Any]:
+        r = send_fcm(
             access_token,
             PushData(
                 token=tok,
@@ -593,16 +648,18 @@ def supabase_webhook(
                 image_url=image_url,
             ),
         )
-        if res.get("status") == 404:
+        if r.get("status") == 404:
             supabase_delete(
                 "user_fcm_tokens",
                 {"user_id": f"eq.{receiver_id}", "fcm_token": f"eq.{tok}"},
             )
-        results.append(res)
+        return r
+
+    with ThreadPoolExecutor(max_workers=min(8, len(tokens))) as pool:
+        results = list(pool.map(_send_one, tokens))
 
     return {
         "mode": "direct",
         "sent_count": len(results),
         "results": results,
-        "embed_debug": embed_debug,
     }
